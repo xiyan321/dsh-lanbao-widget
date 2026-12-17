@@ -79,10 +79,12 @@
 | 偏低 | 0 < 余额 < 阈值 | 琥珀色点 + 气泡变琥珀 + 台词「余额有点低了，省着点用～」 |
 | 见底 | 余额为 0 | 红点 + 蓝宝一直「疑惑」+「余额见底了！先充点吧。」 |
 | 读取失败 | 网络 / HTTP / 返回结构异常 | 红点 + 气泡显示「余额读取失败」，并保留上一次数值（标注「缓存」） |
-| 未配置密钥 | 找不到 `DEEPSEEK_API_KEY` | 灰点 + `余额 —`，**不会**一直苦着脸 |
+| 未配置余额来源 | 找不到 `DEEPSEEK_API_KEY` 且未登录 DeepSeek 账号 | 灰点 + `余额 —`，**不会**一直苦着脸 |
 
-余额走 DSH 自己的凭据服务（`ctx.credentials.resolve('DEEPSEEK_API_KEY')`），接口是
-`https://api.deepseek.com/user/balance`；密钥只留在宿主进程，绝不下发到页面。
+余额优先走 DSH 自己的凭据服务（`ctx.credentials.resolve('DEEPSEEK_API_KEY')`），接口是
+`https://api.deepseek.com/user/balance`；只登录了 DeepSeek 账号、没配置 API Key 时，自动回退到
+`ctx.deepseekAccount.getBalance()`（充值余额来自 `value`，赠金来自 `bonusWallets`，同币种相加）。
+密钥和账号令牌都只留在宿主进程，绝不下发到页面。
 
 缓存 60 秒；自动刷新（回合结束）最小间隔 15 秒，手动「刷新」最小间隔 3 秒。
 每轮花费 = 回合开始前的余额 − 回合结束后的余额。

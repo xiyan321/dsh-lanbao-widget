@@ -84,6 +84,23 @@ const fakeCredentials = {
   },
 }
 
+// DSH 桌面端可能只登录了 DeepSeek 账号，并不存在 DEEPSEEK_API_KEY。
+// 假账号服务覆盖两条余额来源之间的回退与钱包合并。
+let accountMode = 'signed-out'
+let accountBalance = null
+const fakeAccount = {
+  calls: 0,
+  client: null,
+  async getBalance(client) {
+    this.calls += 1
+    this.client = client
+    if (accountMode === 'throw') throw new Error('账号服务超时')
+    if (accountMode === 'failed') return { status: 'failed' }
+    if (accountMode === 'signed-out') return null
+    return accountBalance
+  },
+}
+
 const ctx = {
   webServer: {
     register(route) {
@@ -99,6 +116,7 @@ const ctx = {
   },
   get(name) {
     if (name === 'credentials') return fakeCredentials
+    if (name === 'deepseekAccount') return fakeAccount
     // DSH 0.3 的 connection 不再暴露 requestRejection；旧调用方式不应再被依赖。
     if (name === 'connection') return { browserPeer: {}, admit() { return { rejection: 401 } } }
     return undefined
@@ -205,6 +223,7 @@ await tick()
 let s = await state()
 assert.equal(s.ok, true)
 assert.equal(s.version, pkg.version, '宿主版本与 package.json 不一致')
+assert.equal(fakeAccount.calls, 0, 'API Key 可用时不应额外请求账号余额')
 assert.equal(s.balance.level, 'ok', `初始余额应 ok，实际 ${s.balance.level}`)
 assert.equal(s.balance.total, 123.45)
 assert.equal(s.balance.granted, 10)
@@ -260,6 +279,94 @@ s = await state()
 assert.equal(s.balance.level, 'unknown')
 assert.equal(s.phase, 'idle')
 credentialsMode = 'ok'
+await refresh()
+
+// ═══════════════ ②b 无 API Key 时回退到 DSH 已登录的 DeepSeek 账号 ═══════════════
+accountMode = 'ready'
+accountBalance = {
+  status: 'ready',
+  value: [
+    { currency: 'CNY', balance: '40.00' },
+    { currency: 'USD', balance: '5.00' },
+    { currency: 'CNY', balance: '2.10' },
+  ],
+  bonusWallets: [
+    { currency: 'CNY', balance: '3.25' },
+    { currency: 'USD', balance: '1.00' },
+  ],
+}
+credentialsMode = 'empty'
+let accountCallsBefore = fakeAccount.calls
+r = await refresh()
+assert.equal(r.ok, true, `无 API Key 时应从账号读到余额：${r.error || r.balance?.error}`)
+assert.equal(fakeAccount.calls, accountCallsBefore + 1, '无 API Key 时未调用 deepseekAccount.getBalance')
+assert.equal(fakeAccount.client.version, pkg.version, '账号请求版本头与包版本不一致')
+assert.equal(fakeAccount.client.locale, 'zh_CN')
+assert.ok(Number.isInteger(fakeAccount.client.timezoneOffsetSeconds), '账号请求缺少时区偏移')
+s = await state()
+assert.equal(s.balance.level, 'ok')
+assert.equal(s.balance.total, 45.35, '账号总余额应为同币种充值余额 + 赠金余额')
+assert.equal(s.balance.granted, 3.25, '赠金应来自 bonusWallets')
+assert.equal(s.balance.toppedUp, 42.1, '充值余额应来自 value 钱包之和')
+assert.equal(s.balance.currency, 'CNY')
+assert.equal(s.balance.symbol, '¥')
+
+// API Key 请求失败时，已登录账号仍可作为后备来源
+credentialsMode = 'ok'
+mock.fail = 'network down'
+accountBalance = {
+  status: 'ready',
+  value: [{ currency: 'CNY', balance: '70.00' }],
+  bonusWallets: [{ currency: 'CNY', balance: '1.10' }],
+}
+r = await refresh()
+mock.fail = null
+assert.equal(r.ok, true, 'API Key 失败时应继续尝试账号余额')
+s = await state()
+assert.equal(s.balance.total, 71.1)
+
+// 只有美元钱包时选 USD，不把不同币种相加
+credentialsMode = 'empty'
+accountBalance = {
+  status: 'ready',
+  value: [{ currency: 'USD', balance: '7.50' }],
+  bonusWallets: [{ currency: 'USD', balance: '2.00' }],
+}
+r = await refresh()
+assert.equal(r.ok, true)
+assert.equal(r.balance.currency, 'USD')
+assert.equal(r.balance.symbol, '$')
+s = await state()
+assert.equal(s.balance.total, 9.5)
+assert.equal(s.balance.granted, 2)
+assert.equal(s.balance.toppedUp, 7.5)
+
+// 账号钱包查询失败/抛异常 → error，并保留上一次数值
+accountMode = 'failed'
+r = await refresh()
+assert.equal(r.ok, false)
+assert.ok(r.balance.error.includes('账号余额读取失败'), `账号失败原因不明确：${r.balance.error}`)
+s = await state()
+assert.equal(s.balance.level, 'error')
+assert.equal(s.balance.total, 9.5, '账号查询失败时应保留上一份可用数值')
+
+accountMode = 'throw'
+r = await refresh()
+assert.equal(r.ok, false)
+assert.ok(r.balance.error.includes('账号服务超时'), '账号抛异常时缺少错误说明')
+
+// 既没 Key 也没登录账号 → unknown，不误报错误或零余额
+accountMode = 'signed-out'
+r = await refresh()
+assert.equal(r.ok, false)
+assert.equal(r.balance.level, 'unknown')
+assert.ok(r.balance.error.includes('没有已登录的 DeepSeek 账号'), `未登录账号的提示不明确：${r.balance.error}`)
+s = await state()
+assert.equal(s.balance.level, 'unknown')
+
+// 恢复 API Key 余额，供后面的状态机断言使用
+credentialsMode = 'ok'
+mock.balance = { total_balance: '88.80', granted_balance: '8.80', topped_up_balance: '80.00', currency: 'CNY' }
 await refresh()
 
 // ═══════════════ ③ 情境状态机 ═══════════════
