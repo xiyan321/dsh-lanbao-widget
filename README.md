@@ -3,6 +3,8 @@
 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）Web 界面右下角的角色挂件：
 把「蓝宝」——深海蓝发、鲨鱼兜帽的小男孩——挂到页面角落，**按情境切换表情和台词，并提示 DeepSeek 余额**。
 
+> **兼容性**：v1.2.0 起要求 DSH `^0.3.0-rc.3`（已验证 0.3.0-rc.3）；DSH 0.2.x 请继续使用 v1.1.0。
+
 > A mascot widget for the DSH Web UI: switches among five expressions (idle / thinking / busy / happy /
 > confused) based on live session events, comments on what it is doing, and keeps an eye on your DeepSeek
 > balance — with low-balance warnings and a per-turn cost readout.

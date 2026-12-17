@@ -42,12 +42,17 @@ globalThis.fetch = async () => {
 }
 
 const { default: plugin } = await import('../lib/index.js')
+const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+// DSH 0.3.0-rc.3 的版本要求：旧版的 <0.3.0-0 会直接拒绝加载这个插件。
+assert.equal(pkg.engines.dsh, '^0.3.0-rc.3', 'engines.dsh 未覆盖当前 DSH 0.3 系列')
 
 const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const routes = new Map()
 const taps = []
 const eventHandlers = new Map()
+const indexInjects = []
 
 function makeRes() {
   return {
@@ -94,6 +99,8 @@ const ctx = {
   },
   get(name) {
     if (name === 'credentials') return fakeCredentials
+    // DSH 0.3 的 connection 不再暴露 requestRejection；旧调用方式不应再被依赖。
+    if (name === 'connection') return { browserPeer: {}, admit() { return { rejection: 401 } } }
     return undefined
   },
   on(name, handler) {
@@ -106,7 +113,8 @@ const ctx = {
 }
 
 const root = {
-  on() {
+  on(name, handler) {
+    if (name === 'webserver/index-inject') indexInjects.push(handler)
     return () => {}
   },
   inject(deps, cb) {
@@ -119,6 +127,14 @@ const root = {
 }
 
 plugin.apply(root, { userRefreshMs: 0 })
+
+// DSH 0.3 的 webserver/index-inject 签名是 (table, peer)；表格仍在第一个参数。
+assert.equal(indexInjects.length, 1, '未订阅 webserver/index-inject')
+const injectedRows = []
+indexInjects[0](injectedRows, { id: 'owner-peer' })
+assert.equal(injectedRows.length, 1, '未向 DSH 0.3 的 index 注入表写入脚本')
+assert.equal(injectedRows[0].kind, 'script')
+assert.ok(injectedRows[0].text.includes('/dsh-lanbao/widget.js'), '注入脚本地址不正确')
 
 async function call(kind, path, extra = {}) {
   const route = routes.get(`${kind}:${path}`)
@@ -143,6 +159,9 @@ for (const key of [
   'exact:/dsh-lanbao/health.json',
 ]) {
   assert.ok(routes.has(key), `缺少路由 ${key}`)
+}
+for (const [key, route] of routes) {
+  assert.equal(route.auth, 'required', `路由 ${key} 未显式声明需要登录认证`)
 }
 assert.equal(taps.length, 1, 'tapIndex 未注册')
 
@@ -185,6 +204,7 @@ for (const name of ['idle', 'thinking', 'busy', 'happy', 'confused']) {
 await tick()
 let s = await state()
 assert.equal(s.ok, true)
+assert.equal(s.version, pkg.version, '宿主版本与 package.json 不一致')
 assert.equal(s.balance.level, 'ok', `初始余额应 ok，实际 ${s.balance.level}`)
 assert.equal(s.balance.total, 123.45)
 assert.equal(s.balance.granted, 10)
@@ -281,18 +301,41 @@ assert.equal(s.reason, 'turn-completed')
 
 // 回合失败 → 疑惑 + 原因
 onEvent(session, { type: 'turn/start', data: { turn: 2 } })
-onEvent(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'failed', error: { message: '模型超时' } } } })
+onEvent(session, { type: 'turn/end', data: { turn: 2, reason: { kind: 'error', error: { message: '模型超时', code: 'TIMEOUT' } } } })
 s = await state()
 assert.equal(s.phase, 'confused')
 assert.equal(s.reason, 'turn-failed')
 assert.ok(s.detail.includes('模型超时'))
 
-// 工具报错 → 瞬时疑惑（用新会话，避开上面的 turn-failed）
+// 工具报错 → 瞬时疑惑；随后用户中止回合 → 「已停下」
 onEvent({ id: 'sess-3' }, { type: 'turn/start', data: { turn: 9 } })
+onEvent({ id: 'sess-3' }, { type: 'tool/call', data: { turn: 9, step: 1, callId: 'x', name: 'some_tool', arguments: '{}' } })
 onEvent({ id: 'sess-3' }, { type: 'tool/result', data: { turn: 9, step: 1, callId: 'x', message: { toolCallId: 'x', isError: true }, error: { name: 'Boom', code: 'E' } } })
 onEvent({ id: 'sess-3' }, { type: 'turn/end', data: { turn: 9, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
 s = await state()
-assert.ok(['turn-aborted', 'tool-error', 'interrupted'].includes(s.reason), `异常原因未知：${s.reason}`)
+assert.equal(s.reason, 'turn-aborted')
+
+// 没有进行中的回合时，工具报错应显示瞬时「疑惑」
+onEvent({ id: 'sess-tool' }, { type: 'tool/result', data: { turn: 1, step: 1, callId: 'y', message: { toolCallId: 'y', isError: true }, error: { name: 'Boom', code: 'E' } } })
+s = await state()
+assert.equal(s.phase, 'confused')
+assert.equal(s.reason, 'tool-error')
+
+// DSH 0.3 新增的 TurnEndReason：interrupted / blocked / max-tokens / forked 都应有归处
+onEvent({ id: 'sess-4' }, { type: 'turn/start', data: { turn: 1 } })
+onEvent({ id: 'sess-4' }, { type: 'assistant/message', data: { turn: 1, step: 1, interrupted: true, message: { role: 'assistant' }, stream: [] } })
+onEvent({ id: 'sess-4' }, { type: 'turn/end', data: { turn: 1, reason: { kind: 'interrupted' } } })
+s = await state()
+assert.equal(s.phase, 'confused')
+assert.equal(s.reason, 'interrupted')
+
+for (const kind of ['blocked', 'max-tokens']) {
+  onEvent({ id: 'sess-5' }, { type: 'turn/start', data: { turn: 1 } })
+  onEvent({ id: 'sess-5' }, { type: 'turn/end', data: { turn: 1, reason: { kind } } })
+  s = await state()
+  assert.equal(s.phase, 'confused')
+  assert.equal(s.reason, 'turn-blocked', `TurnEndReason=${kind} 应归为 turn-blocked`)
+}
 
 // ═══════════════ ④ 设置、越权与开销 ═══════════════
 async function postSettings(payload) {
@@ -354,6 +397,27 @@ await routes.get('exact:/dsh-lanbao/state.json').handler(
   crossRes,
 )
 assert.equal(crossRes.statusCode, 403, '跨源请求未被拒')
+
+const sameSiteRes = makeRes()
+await routes.get('exact:/dsh-lanbao/state.json').handler(
+  { url: '/dsh-lanbao/state.json', method: 'GET', headers: { host: '127.0.0.1:3080', 'sec-fetch-site': 'same-site' } },
+  sameSiteRes,
+)
+assert.equal(sameSiteRes.statusCode, 403, '同站跨源请求未被拒')
+
+const nullOriginRes = makeRes()
+await routes.get('exact:/dsh-lanbao/state.json').handler(
+  { url: '/dsh-lanbao/state.json', method: 'GET', headers: { host: '127.0.0.1:3080', origin: 'null' } },
+  nullOriginRes,
+)
+assert.equal(nullOriginRes.statusCode, 403, 'Origin: null 请求未被拒')
+
+const sameOriginRes = makeRes()
+await routes.get('exact:/dsh-lanbao/state.json').handler(
+  { url: '/dsh-lanbao/state.json', method: 'GET', headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080', 'sec-fetch-site': 'same-origin' } },
+  sameOriginRes,
+)
+assert.equal(sameOriginRes.statusCode, 200, '同源请求应正常放行')
 
 const before = mock.calls
 await state()

@@ -1,6 +1,6 @@
 {
   "name": "dsh-lanbao-widget",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "蓝宝挂件：DSH Web 右下角的深海小鲨鱼，按情境切换表情与台词，并提示 DeepSeek 余额",
   "keywords": [
     "dsh",
@@ -35,7 +35,7 @@
   },
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    "dsh": "^0.3.0-rc.3"
   },
   "author": "李苒",
   "license": "MIT",
